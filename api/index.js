@@ -1,16 +1,35 @@
 import "dotenv/config";
+import { timingSafeEqual } from "node:crypto";
 import express from "express";
 import { createClient } from "@supabase/supabase-js";
-import { validarLancamento } from "./validacao.js";
+import { validarLancamento, validarMes, somarTotais } from "./validacao.js";
 
-// SEM AUTENTICAÇÃO por enquanto: qualquer um que alcance a API grava em nome de qualquer usuário.
-// Por isso ela só ouve em 127.0.0.1 (esta máquina). Para reativar o token, veja o commit d898e80.
+// AUTENTICAÇÃO (decisão do projeto):
+// - POST /lancamentos: SEM token, por enquanto (o token geral está no commit d898e80).
+// - GET /transacoes: COM token Bearer (API_TOKEN), porque devolve os dados financeiros da Cláudia.
+// - LOCAL (padrão): ouve só nesta máquina (127.0.0.1 e ::1).
+// - PÚBLICO (no Railway, ou HOST=0.0.0.0): ouve na rede. ATENÇÃO: aí qualquer um que tenha a URL
+//   grava em nome de qualquer usuário, com a chave que ignora o RLS.
 
-const { SUPABASE_URL, SUPABASE_KEY } = process.env;
+const { SUPABASE_URL, SUPABASE_KEY, API_TOKEN } = process.env;
+const PUBLICO =
+  process.env.HOST === "0.0.0.0" || Boolean(process.env.RAILWAY_ENVIRONMENT_NAME || process.env.RAILWAY_ENVIRONMENT);
+
+// Usuário fixo do GET /transacoes (a Cláudia), até a API ter login.
+const USUARIO_TRANSACOES = 1;
+// O PostgREST devolve no máximo 1000 linhas por pedido: busca em páginas para não cortar a lista.
+const TAMANHO_PAGINA = 1000;
 
 if (!SUPABASE_URL || !SUPABASE_KEY) {
-  console.error("Defina SUPABASE_URL e SUPABASE_KEY no arquivo .env (veja .env.example).");
+  console.error("Defina SUPABASE_URL e SUPABASE_KEY (no .env local ou nas Variables do Railway).");
   process.exit(1);
+}
+
+// Sem API_TOKEN válido o servidor sobe (o POST continua funcionando), mas o GET /transacoes
+// fica fechado: responde 503 em vez de abrir os dados sem proteção.
+const tokenEsperado = API_TOKEN && API_TOKEN.length >= 32 ? Buffer.from(API_TOKEN) : null;
+if (!tokenEsperado) {
+  console.warn("API_TOKEN ausente ou com menos de 32 caracteres: GET /transacoes vai responder 503.");
 }
 
 // SUPABASE_KEY é a chave service_role (ou secret): o supabase.sql liga RLS sem políticas e
@@ -18,6 +37,34 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY, {
   auth: { persistSession: false, autoRefreshToken: false },
 });
+
+// O detalhe do erro do banco ou da rede (coluna, constraint, host) vai só para o log do
+// servidor (aparece no painel do Railway). Quem chamou recebe uma mensagem nossa.
+const MENSAGEM_ERRO_BANCO = "Não foi possível falar com o banco de dados. Tente de novo em instantes.";
+function registrarErroBanco(onde, erro) {
+  console.error(`[erro do banco] ${onde}:`, erro?.message ?? erro);
+}
+
+// Devolve null se o token confere, ou o motivo da recusa (sem revelar nada do token esperado).
+function problemaNoToken(cabecalho) {
+  if (!cabecalho) return "Falta o cabeçalho Authorization: Bearer <token>.";
+  const partes = cabecalho.trim().split(/\s+/);
+  if (partes.length !== 2 || partes[0].toLowerCase() !== "bearer") {
+    return "Use o formato Authorization: Bearer <token> (uma vez só a palavra Bearer).";
+  }
+  const recebido = Buffer.from(partes[1]);
+  if (recebido.length !== tokenEsperado.length || !timingSafeEqual(recebido, tokenEsperado)) {
+    return "Token inválido.";
+  }
+  return null;
+}
+
+function exigirToken(req, res, next) {
+  if (!tokenEsperado) return res.status(503).json({ erro: "Leitura desligada: o servidor está sem API_TOKEN." });
+  const problema = problemaNoToken(req.get("authorization"));
+  if (problema) return res.status(401).json({ erro: problema });
+  next();
+}
 
 // Mesma regra do conferirDono do app (R8): conta e categoria do usuário, categoria ativa
 // e do mesmo tipo do lançamento. Devolve { erro, status } ou null.
@@ -28,7 +75,10 @@ async function conferirDono({ usuario_id, conta_id, categoria_id, tipo }) {
     .eq("conta_id", conta_id)
     .eq("usuario_id", usuario_id)
     .maybeSingle();
-  if (conta.error) return { status: 500, erro: conta.error.message };
+  if (conta.error) {
+    registrarErroBanco("conferir conta", conta.error);
+    return { status: 500, erro: MENSAGEM_ERRO_BANCO };
+  }
   if (!conta.data) return { status: 400, erro: "Conta inválida." };
 
   const categoria = await supabase
@@ -38,12 +88,53 @@ async function conferirDono({ usuario_id, conta_id, categoria_id, tipo }) {
     .eq("usuario_id", usuario_id)
     .eq("ativa", true)
     .maybeSingle();
-  if (categoria.error) return { status: 500, erro: categoria.error.message };
+  if (categoria.error) {
+    registrarErroBanco("conferir categoria", categoria.error);
+    return { status: 500, erro: MENSAGEM_ERRO_BANCO };
+  }
   if (!categoria.data) return { status: 400, erro: "Categoria inválida." };
   if (categoria.data.tipo !== tipo) {
     return { status: 400, erro: "A categoria escolhida não é do mesmo tipo (entrada ou saída) do lançamento." };
   }
   return null;
+}
+
+// Previstos ficam fora, como em todo total real do app (ver previstos.sql). Mas o banco da API
+// pode ainda não ter rodado o previstos.sql: sem a coluna, nenhum lançamento é previsto e o
+// filtro sai. Fica guardado para não repetir a tentativa a cada pedido.
+const COLUNA_INEXISTENTE = "42703"; // código do Postgres para "column does not exist"
+let bancoTemPrevisto = true;
+
+// Lançamentos REALIZADOS do usuário em [de, ate). Lança o erro do banco para a rota tratar.
+async function buscarLancamentos(usuario_id, de, ate) {
+  try {
+    return await buscarPaginas(usuario_id, de, ate);
+  } catch (e) {
+    if (!bancoTemPrevisto || e?.code !== COLUNA_INEXISTENTE || !String(e.message).includes("previsto")) throw e;
+    console.warn("Coluna lancamentos.previsto não existe neste banco (previstos.sql não rodou): lendo sem o filtro.");
+    bancoTemPrevisto = false;
+    return buscarPaginas(usuario_id, de, ate);
+  }
+}
+
+async function buscarPaginas(usuario_id, de, ate) {
+  const todos = [];
+  for (let inicio = 0; ; inicio += TAMANHO_PAGINA) {
+    let consulta = supabase
+      .from("lancamentos")
+      .select("lancamento_id, data_lancamento, tipo, valor, descricao, conta_id, categoria_id")
+      .eq("usuario_id", usuario_id);
+    if (bancoTemPrevisto) consulta = consulta.eq("previsto", false);
+    const { data, error } = await consulta
+      .gte("data_lancamento", de)
+      .lt("data_lancamento", ate)
+      .order("data_lancamento", { ascending: true })
+      .order("lancamento_id", { ascending: true })
+      .range(inicio, inicio + TAMANHO_PAGINA - 1);
+    if (error) throw error;
+    todos.push(...data);
+    if (data.length < TAMANHO_PAGINA) return todos;
+  }
 }
 
 const app = express();
@@ -52,7 +143,7 @@ app.use(express.json({ limit: "10kb" }));
 
 // Só diz que o serviço está de pé, sem dado nenhum.
 app.get("/health", (req, res) => {
-  res.status(200).json({ servico: "caderneta-api", versao: "1.0.0" });
+  res.status(200).json({ servico: "caderneta-api", versao: "1.1.0" });
 });
 
 app.post("/lancamentos", async (req, res) => {
@@ -69,11 +160,36 @@ app.post("/lancamentos", async (req, res) => {
       .select("lancamento_id")
       .single();
 
-    if (error) return res.status(500).json({ erro: error.message });
+    if (error) {
+      registrarErroBanco("gravar lançamento", error);
+      return res.status(500).json({ erro: MENSAGEM_ERRO_BANCO });
+    }
     return res.status(201).json({ lancamento_id: data.lancamento_id });
   } catch (e) {
     // Falha de rede/conexão com o Supabase: nunca responde sucesso.
-    return res.status(500).json({ erro: e instanceof Error ? e.message : "Erro inesperado." });
+    registrarErroBanco("gravar lançamento", e);
+    return res.status(500).json({ erro: MENSAGEM_ERRO_BANCO });
+  }
+});
+
+// GET /transacoes?mes=AAAA-MM: lançamentos realizados do usuário 1 no mês e totais por tipo.
+app.get("/transacoes", exigirToken, async (req, res) => {
+  const periodo = validarMes(req.query.mes);
+  if (periodo.erro) return res.status(400).json({ erro: periodo.erro });
+
+  try {
+    const linhas = await buscarLancamentos(USUARIO_TRANSACOES, periodo.de, periodo.ate);
+    const lancamentos = linhas.map((l) => ({ ...l, valor: Number(l.valor) }));
+    return res.status(200).json({
+      mes: periodo.mes,
+      usuario_id: USUARIO_TRANSACOES,
+      quantidade: lancamentos.length,
+      totais: somarTotais(lancamentos),
+      lancamentos,
+    });
+  } catch (e) {
+    registrarErroBanco("listar transações", e);
+    return res.status(500).json({ erro: MENSAGEM_ERRO_BANCO });
   }
 });
 
@@ -84,12 +200,18 @@ app.use((req, res) => res.status(404).json({ erro: "Rota não encontrada." }));
 // eslint-disable-next-line @typescript-eslint/no-unused-vars
 app.use((err, req, res, _next) => {
   const status = err.status ?? err.statusCode ?? 500;
+  if (status === 500) console.error("[erro inesperado]", err);
   res.status(status).json({ erro: status === 500 ? "Erro inesperado." : "Corpo JSON inválido." });
 });
 
 const PORT = process.env.PORT || 3000;
-// Só esta máquina: sem token, abrir para a rede deixaria qualquer um gravar em dados reais.
-// Ouve no IPv4 e no IPv6 locais porque, no Windows, "localhost" costuma ir primeiro para ::1.
-app.listen(PORT, "127.0.0.1", () => console.log(`API ouvindo em http://localhost:${PORT} (sem autenticação)`));
-app.listen(PORT, "::1").on("error", () => {}); // sem IPv6 na máquina: segue só com o IPv4
-
+if (PUBLICO) {
+  // O proxy do Railway entra pela rede do contêiner, não pelo 127.0.0.1: precisa ouvir em todas.
+  app.listen(PORT, "0.0.0.0", () =>
+    console.warn(`API ouvindo na porta ${PORT} (modo PÚBLICO: POST sem token, GET /transacoes com token)`),
+  );
+} else {
+  // Só esta máquina. IPv4 e IPv6 porque, no Windows, "localhost" costuma ir primeiro para ::1.
+  app.listen(PORT, "127.0.0.1", () => console.log(`API ouvindo em http://localhost:${PORT} (local)`));
+  app.listen(PORT, "::1").on("error", () => {}); // sem IPv6 na máquina: segue só com o IPv4
+}

@@ -1,7 +1,7 @@
 {
   "info": {
     "name": "Caderneta API",
-    "description": "Pedidos de teste da API em api/. Use com o ambiente 'Caderneta API (local)', que define baseUrl. A API está SEM autenticação por enquanto. As pastas 1 e 2 nunca gravam; a 3 grava em dados reais.",
+    "description": "Pedidos de teste da API em api/. Use com o ambiente 'Caderneta API (local)' ou 'Caderneta API (Railway)', que definem baseUrl e token: rodar a mesma coleção nos dois prova que respondem igual. POST /lancamentos está SEM autenticação por enquanto; GET /transacoes exige o token (API_TOKEN). As pastas 1, 2 e 4 nunca gravam; a 3 grava em dados reais.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "item": [
@@ -362,6 +362,266 @@
                 }
               }
             }
+          }
+        }
+      ]
+    },
+    {
+      "name": "4. Transações do mês (não grava)",
+      "item": [
+        {
+          "name": "Mês válido → 200",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/transacoes?mes=2025-05",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transacoes"
+              ],
+              "query": [
+                {
+                  "key": "mes",
+                  "value": "2025-05"
+                }
+              ]
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "description": "Esperado: 200 com mes, quantidade, totais { entrada, saida, saldo } e a lista de lançamentos realizados do usuário 1. Mês sem lançamentos vem com totais zerados."
+          }
+        },
+        {
+          "name": "Sem token → 401",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/transacoes?mes=2025-05",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transacoes"
+              ],
+              "query": [
+                {
+                  "key": "mes",
+                  "value": "2025-05"
+                }
+              ]
+            },
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [],
+            "description": "Esperado: 401 \"Falta o cabeçalho Authorization\"."
+          }
+        },
+        {
+          "name": "Token errado → 401",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/transacoes?mes=2025-05",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transacoes"
+              ],
+              "query": [
+                {
+                  "key": "mes",
+                  "value": "2025-05"
+                }
+              ]
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "token-errado",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "description": "Esperado: 401 \"Token inválido.\""
+          }
+        },
+        {
+          "name": "Mês 13 → 400",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/transacoes?mes=2025-13",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transacoes"
+              ],
+              "query": [
+                {
+                  "key": "mes",
+                  "value": "2025-13"
+                }
+              ]
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "description": "Esperado: 400 \"mes deve estar no formato AAAA-MM\"."
+          }
+        },
+        {
+          "name": "Mês sem zero → 400",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/transacoes?mes=2025-5",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transacoes"
+              ],
+              "query": [
+                {
+                  "key": "mes",
+                  "value": "2025-5"
+                }
+              ]
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "description": "Esperado: 400."
+          }
+        },
+        {
+          "name": "Data completa no lugar do mês → 400",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/transacoes?mes=2025-05-01",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transacoes"
+              ],
+              "query": [
+                {
+                  "key": "mes",
+                  "value": "2025-05-01"
+                }
+              ]
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "description": "Esperado: 400."
+          }
+        },
+        {
+          "name": "Sem mes → 400",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/transacoes",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transacoes"
+              ]
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "description": "Esperado: 400."
+          }
+        },
+        {
+          "name": "Mês repetido → 400",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/transacoes?mes=2025-05&mes=2025-06",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transacoes"
+              ],
+              "query": [
+                {
+                  "key": "mes",
+                  "value": "2025-05"
+                },
+                {
+                  "key": "mes",
+                  "value": "2025-06"
+                }
+              ]
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "header": [],
+            "description": "Esperado: 400 (o Express entrega um array)."
           }
         }
       ]
