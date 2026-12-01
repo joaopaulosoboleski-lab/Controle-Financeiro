@@ -1,0 +1,6 @@
+# O que o "railway up" NÃO envia. Segredos vão nas Variables do serviço, nunca no upload.
+.env
+.env.*
+!.env.example
+node_modules
+.git

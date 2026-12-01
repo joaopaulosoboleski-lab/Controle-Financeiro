@@ -61,3 +61,37 @@ export function validarLancamento(corpo) {
     },
   };
 }
+
+// ?mes=AAAA-MM de GET /transacoes. Devolve { erro } ou { mes, de, ate }, com o período
+// meio-aberto [de, ate): "ate" é o dia 1 do mês seguinte, então fevereiro, meses de 30 dias
+// e dezembro (vira janeiro do ano seguinte) saem certos sem calcular o último dia.
+// Tudo em texto AAAA-MM-DD, sem Date local, para não depender do fuso do servidor.
+export function validarMes(mes) {
+  // ?mes=a&mes=b chega como array no Express: não é texto, é erro.
+  if (typeof mes !== "string" || !/^\d{4}-(0[1-9]|1[0-2])$/.test(mes)) {
+    return { erro: "mes deve estar no formato AAAA-MM (ex.: 2025-05)." };
+  }
+  const [ano, m] = mes.split("-").map(Number);
+  if (ano < 1900) return { erro: "mes deve estar no formato AAAA-MM (ex.: 2025-05)." };
+  const proxAno = m === 12 ? ano + 1 : ano;
+  const proxMes = m === 12 ? 1 : m + 1;
+  return {
+    mes,
+    de: `${mes}-01`,
+    ate: `${String(proxAno).padStart(4, "0")}-${String(proxMes).padStart(2, "0")}-01`,
+  };
+}
+
+// Totais por tipo somados em centavos inteiros (0.1 + 0.2 em float daria 0.30000000000000004).
+// Mês sem lançamentos devolve zeros, nunca chave faltando.
+export function somarTotais(lancamentos) {
+  const centavos = { entrada: 0, saida: 0 };
+  for (const l of lancamentos) {
+    if (l.tipo in centavos) centavos[l.tipo] += Math.round(Number(l.valor) * 100);
+  }
+  return {
+    entrada: centavos.entrada / 100,
+    saida: centavos.saida / 100,
+    saldo: (centavos.entrada - centavos.saida) / 100,
+  };
+}
