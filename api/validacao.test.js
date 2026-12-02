@@ -1,6 +1,99 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { validarLancamento, validarMes, somarTotais } from "./validacao.js";
+import {
+  validarLancamento,
+  validarMes,
+  somarTotais,
+  converterValorBR,
+  converterDataBR,
+  lerRespostaTally,
+} from "./validacao.js";
+
+const corpoTally = {
+  data: {
+    submissionId: "sub_7f3a9c12",
+    fields: { email: "claudia@exemplo.com.br", valor: "1.250,80", data: "05/05/2025", descricao: "mercado do mes" },
+  },
+};
+
+test("converterValorBR lê o formato brasileiro", () => {
+  assert.equal(converterValorBR("1.250,80"), 1250.8);
+  assert.equal(converterValorBR("1250,80"), 1250.8);
+  assert.equal(converterValorBR("1250,8"), 1250.8);
+  assert.equal(converterValorBR("1250"), 1250);
+  assert.equal(converterValorBR(" 0,10 "), 0.1);
+  assert.equal(converterValorBR("1.234.567,89"), 1234567.89);
+  assert.equal(converterValorBR("0,29"), 0.29);
+});
+
+test("converterValorBR recusa o que é ambíguo ou de outro formato", () => {
+  for (const v of ["", "abc", "1,250.80", "1.25", "12.50", "1.2,00", "1250,801", "-5", "1e3", "R$ 10,00", 1250.8, null]) {
+    assert.ok(Number.isNaN(converterValorBR(v)), `devia recusar ${JSON.stringify(v)}`);
+  }
+});
+
+test("converterDataBR troca DD/MM/AAAA por AAAA-MM-DD e recusa data que não existe", () => {
+  assert.equal(converterDataBR("05/05/2025"), "2025-05-05");
+  assert.equal(converterDataBR("29/02/2024"), "2024-02-29");
+  for (const d of ["31/02/2025", "29/02/2025", "5/5/2025", "2025-05-05", "05-05-2025", "13/13/2025", "", null]) {
+    assert.equal(converterDataBR(d), null, `devia recusar ${JSON.stringify(d)}`);
+  }
+});
+
+test("lerRespostaTally converte o exemplo do enunciado", () => {
+  assert.deepEqual(lerRespostaTally(corpoTally), {
+    dados: {
+      submissao_tally: "sub_7f3a9c12",
+      email: "claudia@exemplo.com.br",
+      valor: 1250.8,
+      data_lancamento: "2025-05-05",
+      descricao: "mercado do mes",
+    },
+  });
+});
+
+test("lerRespostaTally aceita fields como lista do Tally real (pelo rótulo)", () => {
+  const corpo = {
+    data: {
+      submissionId: "sub_1",
+      fields: [
+        { key: "q1", label: "Email", value: "Claudia@Exemplo.com.br" },
+        { key: "q2", label: "valor", value: "10,00" },
+        { key: "q3", label: "data", value: "01/12/2025" },
+      ],
+    },
+  };
+  assert.deepEqual(lerRespostaTally(corpo).dados, {
+    submissao_tally: "sub_1",
+    email: "claudia@exemplo.com.br",
+    valor: 10,
+    data_lancamento: "2025-12-01",
+    descricao: null,
+  });
+});
+
+test("lerRespostaTally recusa corpo incompleto ou inválido", () => {
+  const campos = corpoTally.data.fields;
+  const com = (fields, extra = {}) => ({ data: { submissionId: "sub_1", fields, ...extra } });
+  const casos = [
+    null,
+    {},
+    { data: "x" },
+    com(campos, { submissionId: "" }),
+    com(campos, { submissionId: "a b" }),
+    com(campos, { submissionId: 123 }),
+    { data: { submissionId: "sub_1" } },
+    com({ ...campos, email: "sem-arroba" }),
+    com({ ...campos, valor: "0,00" }),
+    com({ ...campos, valor: "1,250.80" }),
+    com({ ...campos, valor: "100.000.000,00" }),
+    com({ ...campos, data: "31/02/2025" }),
+    com({ ...campos, descricao: 5 }),
+  ];
+  for (const corpo of casos) {
+    assert.ok(lerRespostaTally(corpo).erro, `devia recusar ${JSON.stringify(corpo)}`);
+  }
+});
 
 const exemplo = {
   usuario_id: 1,

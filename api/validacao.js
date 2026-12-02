@@ -95,3 +95,81 @@ export function somarTotais(lancamentos) {
     saldo: (centavos.entrada - centavos.saida) / 100,
   };
 }
+
+// ---------- Webhook do Tally ----------
+
+// "1.250,80" -> 1250.8. Formato brasileiro: ponto só como milhar (grupos de 3) e vírgula
+// decimal com 1 ou 2 casas. Aceita também sem milhar ("1250,80") e inteiro ("1250").
+// Recusa o que é ambíguo ou de outro formato: "1,250.80", "1.25", "12.50", "1.2,00", "-5".
+// Devolve NaN quando não reconhece.
+export function converterValorBR(texto) {
+  if (typeof texto !== "string") return NaN;
+  const t = texto.trim();
+  if (!/^(\d{1,3}(\.\d{3})+|\d+)(,\d{1,2})?$/.test(t)) return NaN;
+  const [inteiro, decimal = ""] = t.replace(/\./g, "").split(",");
+  // Em centavos inteiros: evita 1250.8 * 100 = 125079.99999999999.
+  return (Number(inteiro) * 100 + Number(decimal.padEnd(2, "0"))) / 100;
+}
+
+// "05/05/2025" -> "2025-05-05". Devolve null para formato errado ou data que não existe (31/02).
+export function converterDataBR(texto) {
+  if (typeof texto !== "string") return null;
+  const m = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(texto.trim());
+  if (!m) return null;
+  const iso = `${m[3]}-${m[2]}-${m[1]}`;
+  return dataValida(iso) ? iso : null;
+}
+
+// O Tally real manda "fields" como lista [{ label, value, ... }]; o formato combinado aqui é um
+// objeto { email, valor, data, descricao }. Aceita os dois (na lista, pelo rótulo da pergunta).
+function lerCampos(fields) {
+  if (Array.isArray(fields)) {
+    const campos = {};
+    for (const f of fields) {
+      if (f && typeof f.label === "string") campos[f.label.trim().toLowerCase()] = f.value;
+    }
+    return campos;
+  }
+  if (fields && typeof fields === "object") return fields;
+  return null;
+}
+
+// Corpo do webhook -> { erro } ou { dados: { submissao_tally, email, valor, data_lancamento, descricao } }.
+export function lerRespostaTally(corpo) {
+  const data = corpo && typeof corpo === "object" ? corpo.data : null;
+  if (!data || typeof data !== "object") return { erro: "Corpo sem o objeto data." };
+
+  const { submissionId } = data;
+  if (typeof submissionId !== "string" || !/^[A-Za-z0-9_-]{1,100}$/.test(submissionId)) {
+    return { erro: "submissionId ausente ou inválido." };
+  }
+
+  const campos = lerCampos(data.fields);
+  if (!campos) return { erro: "Corpo sem data.fields." };
+
+  const email = typeof campos.email === "string" ? campos.email.trim().toLowerCase() : "";
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return { erro: "email inválido." };
+
+  const valor = converterValorBR(campos.valor);
+  if (!Number.isFinite(valor) || valor <= 0) {
+    return { erro: "valor deve estar no formato brasileiro e ser maior que zero (ex.: 1.250,80)." };
+  }
+  if (valor > VALOR_MAXIMO) return { erro: "valor acima do máximo permitido." };
+
+  const data_lancamento = converterDataBR(campos.data);
+  if (!data_lancamento) return { erro: "data deve ser uma data DD/MM/AAAA válida." };
+
+  const { descricao } = campos;
+  if (descricao != null && typeof descricao !== "string") return { erro: "descricao deve ser texto." };
+  const texto = typeof descricao === "string" ? descricao.trim() : "";
+
+  return {
+    dados: {
+      submissao_tally: submissionId,
+      email,
+      valor,
+      data_lancamento,
+      descricao: texto === "" ? null : texto,
+    },
+  };
+}
