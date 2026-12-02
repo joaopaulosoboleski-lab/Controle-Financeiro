@@ -7,6 +7,9 @@ import {
   converterValorBR,
   converterDataBR,
   lerRespostaTally,
+  normalizarRotulo,
+  dataDoEnvio,
+  lerValorTally,
 } from "./validacao.js";
 
 const corpoTally = {
@@ -40,11 +43,94 @@ test("converterDataBR troca DD/MM/AAAA por AAAA-MM-DD e recusa data que não exi
   }
 });
 
+// Formato real do formulário "Lançamentos Financeiros" (sem as URLs de PDF/preview, que
+// carregam tokens de acesso, e com e-mail de exemplo).
+const opcoesTipo = [
+  { id: "71c2f245-2400-4dd8-919e-9037cf78f509", text: "Entrada" },
+  { id: "3b23529d-4bb5-4951-ad98-d2af89440f50", text: "Saída" },
+];
+const corpoTallyReal = (idTipo, valor = 300) => ({
+  eventId: "a4f2163d-3061-4a43-b002-be6b19223254",
+  eventType: "FORM_RESPONSE",
+  createdAt: "2026-12-02T00:55:25.726Z",
+  data: {
+    responseId: "M10jLGM",
+    submissionId: "M10jLGM",
+    formId: "0V668Q",
+    formName: "Lançamentos Financeiros",
+    createdAt: "2026-12-02T00:55:25.000Z",
+    fields: [
+      { key: "question_JX8aXr", label: "e-mail", type: "INPUT_EMAIL", value: "Claudia@Exemplo.com.br" },
+      {
+        key: "question_x49e8E",
+        label: "Tipo de Lançamento",
+        type: "DROPDOWN",
+        value: idTipo === undefined ? null : [idTipo],
+        options: opcoesTipo,
+      },
+      { key: "question_gYWyYP", label: "valor", type: "INPUT_NUMBER", value: valor },
+      { key: "question_yjeKj8", label: "Descrição", type: "INPUT_TEXT", value: "txt" },
+    ],
+  },
+});
+
+test("normalizarRotulo tira acento, hífen, espaço e maiúscula", () => {
+  assert.equal(normalizarRotulo("e-mail"), "email");
+  assert.equal(normalizarRotulo("Descrição"), "descricao");
+  assert.equal(normalizarRotulo("Tipo de Lançamento"), "tipodelancamento");
+  assert.equal(normalizarRotulo("SAÍDA"), "saida");
+});
+
+test("dataDoEnvio usa o dia no fuso do Brasil, não o de UTC", () => {
+  assert.equal(dataDoEnvio("2026-12-02T00:55:25.000Z"), "2026-12-01"); // 21:55 do dia 01 em Brasília
+  assert.equal(dataDoEnvio("2026-12-02T03:00:00.000Z"), "2026-12-02"); // meia-noite em Brasília
+  assert.equal(dataDoEnvio("não é data"), null);
+  assert.equal(dataDoEnvio(undefined), null);
+});
+
+test("lerValorTally aceita número com até duas casas e texto brasileiro", () => {
+  assert.equal(lerValorTally(300), 300);
+  assert.equal(lerValorTally(10.5), 10.5);
+  assert.equal(lerValorTally("1.250,80"), 1250.8);
+  assert.ok(Number.isNaN(lerValorTally(10.555)));
+  assert.ok(Number.isNaN(lerValorTally(Infinity)));
+  assert.ok(Number.isNaN(lerValorTally(null)));
+});
+
+test("lerRespostaTally lê o JSON real do formulário (entrada, valor número, sem data)", () => {
+  assert.deepEqual(lerRespostaTally(corpoTallyReal(opcoesTipo[0].id)), {
+    dados: {
+      submissao_tally: "M10jLGM",
+      email: "claudia@exemplo.com.br",
+      tipo: "entrada",
+      valor: 300,
+      data_lancamento: "2026-12-01",
+      descricao: "txt",
+    },
+  });
+  assert.equal(lerRespostaTally(corpoTallyReal(opcoesTipo[1].id)).dados.tipo, "saida");
+});
+
+test("lerRespostaTally: sem resposta no tipo é saída; opção desconhecida e valor ruim são recusados", () => {
+  assert.equal(lerRespostaTally(corpoTallyReal(undefined)).dados.tipo, "saida");
+  assert.ok(lerRespostaTally(corpoTallyReal("id-que-nao-existe")).erro);
+  assert.ok(lerRespostaTally(corpoTallyReal(opcoesTipo[0].id, 0)).erro);
+  assert.ok(lerRespostaTally(corpoTallyReal(opcoesTipo[0].id, "abc")).erro);
+  assert.ok(lerRespostaTally(corpoTallyReal(opcoesTipo[0].id, 10.555)).erro);
+});
+
+test("lerRespostaTally: sem pergunta de data e sem createdAt é recusado", () => {
+  const corpo = corpoTallyReal(opcoesTipo[1].id);
+  delete corpo.data.createdAt;
+  assert.ok(lerRespostaTally(corpo).erro);
+});
+
 test("lerRespostaTally converte o exemplo do enunciado", () => {
   assert.deepEqual(lerRespostaTally(corpoTally), {
     dados: {
       submissao_tally: "sub_7f3a9c12",
       email: "claudia@exemplo.com.br",
+      tipo: "saida",
       valor: 1250.8,
       data_lancamento: "2025-05-05",
       descricao: "mercado do mes",
@@ -66,6 +152,7 @@ test("lerRespostaTally aceita fields como lista do Tally real (pelo rótulo)", (
   assert.deepEqual(lerRespostaTally(corpo).dados, {
     submissao_tally: "sub_1",
     email: "claudia@exemplo.com.br",
+    tipo: "saida",
     valor: 10,
     data_lancamento: "2025-12-01",
     descricao: null,
