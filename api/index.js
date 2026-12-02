@@ -1,17 +1,19 @@
 import "dotenv/config";
-import { timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import express from "express";
 import { createClient } from "@supabase/supabase-js";
-import { validarLancamento, validarMes, somarTotais } from "./validacao.js";
+import { validarLancamento, validarMes, somarTotais, lerRespostaTally } from "./validacao.js";
 
 // AUTENTICAÇÃO (decisão do projeto):
 // - POST /lancamentos: SEM token, por enquanto (o token geral está no commit d898e80).
 // - GET /transacoes: COM token Bearer (API_TOKEN), porque devolve os dados financeiros da Cláudia.
+// - POST /webhooks/tally: COM assinatura do Tally (cabeçalho Tally-Signature, TALLY_SIGNING_SECRET).
 // - LOCAL (padrão): ouve só nesta máquina (127.0.0.1 e ::1).
 // - PÚBLICO (no Railway, ou HOST=0.0.0.0): ouve na rede. ATENÇÃO: aí qualquer um que tenha a URL
 //   grava em nome de qualquer usuário, com a chave que ignora o RLS.
 
-const { SUPABASE_URL, SUPABASE_KEY, API_TOKEN } = process.env;
+const { SUPABASE_URL, SUPABASE_KEY, API_TOKEN, TALLY_SIGNING_SECRET, TALLY_CONTA_ID, TALLY_CATEGORIA_ID } =
+  process.env;
 const PUBLICO =
   process.env.HOST === "0.0.0.0" || Boolean(process.env.RAILWAY_ENVIRONMENT_NAME || process.env.RAILWAY_ENVIRONMENT);
 
@@ -30,6 +32,19 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
 const tokenEsperado = API_TOKEN && API_TOKEN.length >= 32 ? Buffer.from(API_TOKEN) : null;
 if (!tokenEsperado) {
   console.warn("API_TOKEN ausente ou com menos de 32 caracteres: GET /transacoes vai responder 503.");
+}
+
+// O formulário do Tally não diz conta nem categoria: as duas vêm destas variáveis e o e-mail
+// decide o usuário. Sem alguma delas o webhook fica desligado (503), nunca aberto.
+const idPositivo = (texto) => (/^\d+$/.test(texto ?? "") && Number(texto) > 0 ? Number(texto) : null);
+const tally = {
+  segredo: TALLY_SIGNING_SECRET || null,
+  conta_id: idPositivo(TALLY_CONTA_ID),
+  categoria_id: idPositivo(TALLY_CATEGORIA_ID),
+};
+const tallyConfigurado = Boolean(tally.segredo && tally.conta_id && tally.categoria_id);
+if (!tallyConfigurado) {
+  console.warn("Falta TALLY_SIGNING_SECRET, TALLY_CONTA_ID ou TALLY_CATEGORIA_ID: POST /webhooks/tally vai responder 503.");
 }
 
 // SUPABASE_KEY é a chave service_role (ou secret): o supabase.sql liga RLS sem políticas e
@@ -57,6 +72,15 @@ function problemaNoToken(cabecalho) {
     return "Token inválido.";
   }
   return null;
+}
+
+// O Tally assina cada envio: Tally-Signature = base64(HMAC-SHA256(corpo, signing secret)).
+// A conta é feita sobre os bytes que chegaram (corpoBruto), não sobre o JSON já interpretado.
+function assinaturaTallyConfere(corpoBruto, assinatura) {
+  if (!corpoBruto || typeof assinatura !== "string") return false;
+  const esperada = createHmac("sha256", tally.segredo).update(corpoBruto).digest();
+  const recebida = Buffer.from(assinatura.trim(), "base64");
+  return recebida.length === esperada.length && timingSafeEqual(recebida, esperada);
 }
 
 function exigirToken(req, res, next) {
@@ -139,11 +163,86 @@ async function buscarPaginas(usuario_id, de, ate) {
 
 const app = express();
 app.disable("x-powered-by");
+
+// POST /webhooks/tally: resposta do formulário do Tally vira um lançamento de saída.
+// Fica ANTES do express.json geral porque tem parser próprio: guarda o corpo bruto para
+// conferir a assinatura e aceita até 100kb (o Tally real manda os campos com metadados).
+app.post(
+  "/webhooks/tally",
+  express.json({
+    limit: "100kb",
+    verify: (req, _res, buf) => {
+      req.corpoBruto = buf;
+    },
+  }),
+  async (req, res) => {
+    if (!tallyConfigurado) {
+      return res.status(503).json({ erro: "Webhook do Tally desligado: falta configuração no servidor." });
+    }
+    if (!assinaturaTallyConfere(req.corpoBruto, req.get("tally-signature"))) {
+      return res.status(401).json({ erro: "Assinatura do Tally ausente ou inválida." });
+    }
+
+    const { erro, dados } = lerRespostaTally(req.body);
+    if (erro) return res.status(400).json({ erro });
+
+    try {
+      // Achar o usuário pelo e-mail não é checagem de duplicado: essa fica só no upsert abaixo.
+      const usuario = await supabase.from("usuarios").select("usuario_id").eq("email", dados.email).maybeSingle();
+      if (usuario.error) {
+        registrarErroBanco("achar usuário do Tally", usuario.error);
+        return res.status(500).json({ erro: MENSAGEM_ERRO_BANCO });
+      }
+      if (!usuario.data) return res.status(422).json({ erro: "Nenhum usuário cadastrado com este e-mail." });
+      const { usuario_id } = usuario.data;
+
+      // A conta e a categoria das variáveis precisam ser deste usuário, e a categoria, de saída.
+      const problema = await conferirDono({
+        usuario_id,
+        conta_id: tally.conta_id,
+        categoria_id: tally.categoria_id,
+        tipo: "saida",
+      });
+      if (problema?.status === 500) return res.status(500).json({ erro: problema.erro });
+      if (problema) {
+        return res.status(422).json({ erro: `A conta/categoria do Tally não serve para este usuário: ${problema.erro}` });
+      }
+
+      // Idempotência no banco: ON CONFLICT (submissao_tally) DO NOTHING. Dois envios iguais, mesmo
+      // ao mesmo tempo, viram um lançamento só; o repetido volta sem linha (data = []).
+      const { data, error } = await supabase
+        .from("lancamentos")
+        .upsert(
+          {
+            usuario_id,
+            conta_id: tally.conta_id,
+            categoria_id: tally.categoria_id,
+            tipo: "saida",
+            valor: dados.valor,
+            data_lancamento: dados.data_lancamento,
+            descricao: dados.descricao,
+            submissao_tally: dados.submissao_tally,
+          },
+          { onConflict: "submissao_tally", ignoreDuplicates: true },
+        )
+        .select("lancamento_id");
+      if (error) {
+        registrarErroBanco("gravar lançamento do Tally", error);
+        return res.status(500).json({ erro: MENSAGEM_ERRO_BANCO });
+      }
+      return res.status(201).json({ duplicado: data.length === 0 });
+    } catch (e) {
+      registrarErroBanco("webhook do Tally", e);
+      return res.status(500).json({ erro: MENSAGEM_ERRO_BANCO });
+    }
+  },
+);
+
 app.use(express.json({ limit: "10kb" }));
 
 // Só diz que o serviço está de pé, sem dado nenhum.
 app.get("/health", (req, res) => {
-  res.status(200).json({ servico: "caderneta-api", versao: "1.1.0" });
+  res.status(200).json({ servico: "caderneta-api", versao: "1.2.0" });
 });
 
 app.post("/lancamentos", async (req, res) => {
