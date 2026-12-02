@@ -12,8 +12,15 @@ import { validarLancamento, validarMes, somarTotais, lerRespostaTally } from "./
 // - PÚBLICO (no Railway, ou HOST=0.0.0.0): ouve na rede. ATENÇÃO: aí qualquer um que tenha a URL
 //   grava em nome de qualquer usuário, com a chave que ignora o RLS.
 
-const { SUPABASE_URL, SUPABASE_KEY, API_TOKEN, TALLY_SIGNING_SECRET, TALLY_CONTA_ID, TALLY_CATEGORIA_ID } =
-  process.env;
+const {
+  SUPABASE_URL,
+  SUPABASE_KEY,
+  API_TOKEN,
+  TALLY_SIGNING_SECRET,
+  TALLY_CONTA_ID,
+  TALLY_CATEGORIA_ID,
+  TALLY_CATEGORIA_ENTRADA_ID,
+} = process.env;
 const PUBLICO =
   process.env.HOST === "0.0.0.0" || Boolean(process.env.RAILWAY_ENVIRONMENT_NAME || process.env.RAILWAY_ENVIRONMENT);
 
@@ -34,15 +41,16 @@ if (!tokenEsperado) {
   console.warn("API_TOKEN ausente ou com menos de 32 caracteres: GET /transacoes vai responder 503.");
 }
 
-// O formulário do Tally não diz conta nem categoria: as duas vêm destas variáveis e o e-mail
-// decide o usuário. Sem alguma delas o webhook fica desligado (503), nunca aberto.
+// O formulário do Tally não diz conta nem categoria: vêm destas variáveis e o e-mail decide o
+// usuário. TALLY_CATEGORIA_ID é a de SAÍDA; a de ENTRADA é opcional (sem ela, resposta marcada
+// "Entrada" dá 422). Sem segredo, conta ou categoria de saída, o webhook fica desligado (503).
 const idPositivo = (texto) => (/^\d+$/.test(texto ?? "") && Number(texto) > 0 ? Number(texto) : null);
 const tally = {
   segredo: TALLY_SIGNING_SECRET || null,
   conta_id: idPositivo(TALLY_CONTA_ID),
-  categoria_id: idPositivo(TALLY_CATEGORIA_ID),
+  categoria_id: { saida: idPositivo(TALLY_CATEGORIA_ID), entrada: idPositivo(TALLY_CATEGORIA_ENTRADA_ID) },
 };
-const tallyConfigurado = Boolean(tally.segredo && tally.conta_id && tally.categoria_id);
+const tallyConfigurado = Boolean(tally.segredo && tally.conta_id && tally.categoria_id.saida);
 if (!tallyConfigurado) {
   console.warn("Falta TALLY_SIGNING_SECRET, TALLY_CONTA_ID ou TALLY_CATEGORIA_ID: POST /webhooks/tally vai responder 503.");
 }
@@ -164,7 +172,7 @@ async function buscarPaginas(usuario_id, de, ate) {
 const app = express();
 app.disable("x-powered-by");
 
-// POST /webhooks/tally: resposta do formulário do Tally vira um lançamento de saída.
+// POST /webhooks/tally: resposta do formulário do Tally vira um lançamento (entrada ou saída).
 // Fica ANTES do express.json geral porque tem parser próprio: guarda o corpo bruto para
 // conferir a assinatura e aceita até 100kb (o Tally real manda os campos com metadados).
 app.post(
@@ -196,13 +204,13 @@ app.post(
       if (!usuario.data) return res.status(422).json({ erro: "Nenhum usuário cadastrado com este e-mail." });
       const { usuario_id } = usuario.data;
 
-      // A conta e a categoria das variáveis precisam ser deste usuário, e a categoria, de saída.
-      const problema = await conferirDono({
-        usuario_id,
-        conta_id: tally.conta_id,
-        categoria_id: tally.categoria_id,
-        tipo: "saida",
-      });
+      const categoria_id = tally.categoria_id[dados.tipo];
+      if (!categoria_id) {
+        return res.status(422).json({ erro: "Resposta de Entrada, mas o servidor não tem TALLY_CATEGORIA_ENTRADA_ID." });
+      }
+
+      // A conta e a categoria das variáveis precisam ser deste usuário, e a categoria, do tipo marcado.
+      const problema = await conferirDono({ usuario_id, conta_id: tally.conta_id, categoria_id, tipo: dados.tipo });
       if (problema?.status === 500) return res.status(500).json({ erro: problema.erro });
       if (problema) {
         return res.status(422).json({ erro: `A conta/categoria do Tally não serve para este usuário: ${problema.erro}` });
@@ -216,8 +224,8 @@ app.post(
           {
             usuario_id,
             conta_id: tally.conta_id,
-            categoria_id: tally.categoria_id,
-            tipo: "saida",
+            categoria_id,
+            tipo: dados.tipo,
             valor: dados.valor,
             data_lancamento: dados.data_lancamento,
             descricao: dados.descricao,

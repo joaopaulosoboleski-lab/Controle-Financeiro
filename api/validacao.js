@@ -120,21 +120,88 @@ export function converterDataBR(texto) {
   return dataValida(iso) ? iso : null;
 }
 
-// O Tally real manda "fields" como lista [{ label, value, ... }]; o formato combinado aqui é um
-// objeto { email, valor, data, descricao }. Aceita os dois (na lista, pelo rótulo da pergunta).
-function lerCampos(fields) {
-  if (Array.isArray(fields)) {
-    const campos = {};
-    for (const f of fields) {
-      if (f && typeof f.label === "string") campos[f.label.trim().toLowerCase()] = f.value;
-    }
-    return campos;
-  }
-  if (fields && typeof fields === "object") return fields;
-  return null;
+// Rótulo da pergunta -> chave comparável: sem acento, minúsculo e só letras/dígitos.
+// "e-mail" -> "email", "Descrição" -> "descricao", "Tipo de Lançamento" -> "tipodelancamento".
+export function normalizarRotulo(texto) {
+  return String(texto ?? "")
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "");
 }
 
-// Corpo do webhook -> { erro } ou { dados: { submissao_tally, email, valor, data_lancamento, descricao } }.
+// Que pergunta do formulário alimenta cada campo do lançamento (pelo rótulo normalizado).
+// Se o rótulo mudar no Tally, e-mail e data ainda são achados pelo tipo da pergunta.
+const CAMPO_POR_ROTULO = {
+  email: "email",
+  tipo: "tipo",
+  tipodelancamento: "tipo",
+  valor: "valor",
+  data: "data",
+  datadolancamento: "data",
+  descricao: "descricao",
+};
+const CAMPO_POR_TIPO_DE_PERGUNTA = { INPUT_EMAIL: "email", INPUT_DATE: "data" };
+
+// O Tally real manda "fields" como lista [{ label, type, value, options? }]; o formato combinado
+// no começo era um objeto { email, valor, data, descricao }. Aceita os dois.
+function lerCampos(fields) {
+  if (fields && typeof fields === "object" && !Array.isArray(fields)) return fields;
+  if (!Array.isArray(fields)) return null;
+
+  const campos = {};
+  for (const f of fields) {
+    if (!f || typeof f !== "object") continue;
+    const campo = CAMPO_POR_ROTULO[normalizarRotulo(f.label)] ?? CAMPO_POR_TIPO_DE_PERGUNTA[f.type];
+    if (!campo || campo in campos) continue; // a primeira pergunta que casar vale
+    let valor = f.value;
+    // Dropdown/múltipla escolha: value é a lista de ids das opções; troca pelo texto da opção.
+    if (Array.isArray(valor) && Array.isArray(f.options)) {
+      const textos = valor.map((id) => f.options.find((o) => o && o.id === id)?.text).filter(Boolean);
+      valor = textos.length === 1 ? textos[0] : textos; // mais de uma opção fica lista e é recusada
+    }
+    campos[campo] = valor;
+  }
+  return campos;
+}
+
+// Valor do Tally: número (pergunta do tipo número, ex.: 300 ou 10.5) ou texto brasileiro ("1.250,80").
+export function lerValorTally(valor) {
+  if (typeof valor === "number") return Number.isFinite(valor) && duasCasas(valor) ? valor : NaN;
+  return converterValorBR(valor);
+}
+
+// Dia do envio no fuso do Brasil. createdAt vem em UTC: "2026-12-02T00:55:25Z" é 01/12 às 21:55
+// em Brasília, e o lançamento é do dia 01.
+export function dataDoEnvio(criadoEm) {
+  const d = typeof criadoEm === "string" ? new Date(criadoEm) : null;
+  if (!d || Number.isNaN(d.getTime())) return null;
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Sao_Paulo",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(d);
+}
+
+// Data do lançamento: pergunta "data" em DD/MM/AAAA (texto) ou AAAA-MM-DD (pergunta de data do
+// Tally). Sem a pergunta (ou sem resposta), vale o dia do envio.
+function lerDataTally(valor, criadoEm) {
+  if (valor == null || valor === "") return dataDoEnvio(criadoEm);
+  if (typeof valor !== "string") return null;
+  if (dataValida(valor.trim())) return valor.trim();
+  return converterDataBR(valor);
+}
+
+// "Saída"/"saida"/"SAÍDA" -> "saida". Sem a pergunta, é saída (o combinado no começo).
+function lerTipoTally(valor) {
+  if (valor == null || valor === "") return "saida";
+  const t = typeof valor === "string" ? normalizarRotulo(valor) : "";
+  return t === "entrada" || t === "saida" ? t : null;
+}
+
+// Corpo do webhook -> { erro } ou
+// { dados: { submissao_tally, email, tipo, valor, data_lancamento, descricao } }.
 export function lerRespostaTally(corpo) {
   const data = corpo && typeof corpo === "object" ? corpo.data : null;
   if (!data || typeof data !== "object") return { erro: "Corpo sem o objeto data." };
@@ -150,13 +217,16 @@ export function lerRespostaTally(corpo) {
   const email = typeof campos.email === "string" ? campos.email.trim().toLowerCase() : "";
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return { erro: "email inválido." };
 
-  const valor = converterValorBR(campos.valor);
+  const tipo = lerTipoTally(campos.tipo);
+  if (!tipo) return { erro: "Tipo de Lançamento deve ser Entrada ou Saída." };
+
+  const valor = lerValorTally(campos.valor);
   if (!Number.isFinite(valor) || valor <= 0) {
-    return { erro: "valor deve estar no formato brasileiro e ser maior que zero (ex.: 1.250,80)." };
+    return { erro: "valor deve ser um número maior que zero, com até duas casas (ex.: 300, 10.5 ou 1.250,80)." };
   }
   if (valor > VALOR_MAXIMO) return { erro: "valor acima do máximo permitido." };
 
-  const data_lancamento = converterDataBR(campos.data);
+  const data_lancamento = lerDataTally(campos.data, data.createdAt);
   if (!data_lancamento) return { erro: "data deve ser uma data DD/MM/AAAA válida." };
 
   const { descricao } = campos;
@@ -167,6 +237,7 @@ export function lerRespostaTally(corpo) {
     dados: {
       submissao_tally: submissionId,
       email,
+      tipo,
       valor,
       data_lancamento,
       descricao: texto === "" ? null : texto,
