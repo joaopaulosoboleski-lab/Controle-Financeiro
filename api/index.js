@@ -12,8 +12,7 @@ import { validarLancamento, validarMes, somarTotais, lerRespostaTally } from "./
 // - PÚBLICO (no Railway, ou HOST=0.0.0.0): ouve na rede. ATENÇÃO: aí qualquer um que tenha a URL
 //   grava em nome de qualquer usuário, com a chave que ignora o RLS.
 
-const { SUPABASE_URL, SUPABASE_KEY, API_TOKEN, TALLY_SIGNING_SECRET, TALLY_CONTA_ID, TALLY_CATEGORIA_ID } =
-  process.env;
+const { SUPABASE_URL, SUPABASE_KEY, API_TOKEN, TALLY_SIGNING_SECRET } = process.env;
 const PUBLICO =
   process.env.HOST === "0.0.0.0" || Boolean(process.env.RAILWAY_ENVIRONMENT_NAME || process.env.RAILWAY_ENVIRONMENT);
 
@@ -34,17 +33,15 @@ if (!tokenEsperado) {
   console.warn("API_TOKEN ausente ou com menos de 32 caracteres: GET /transacoes vai responder 503.");
 }
 
-// O formulário do Tally não diz conta nem categoria: as duas vêm destas variáveis e o e-mail
-// decide o usuário. Sem alguma delas o webhook fica desligado (503), nunca aberto.
-const idPositivo = (texto) => (/^\d+$/.test(texto ?? "") && Number(texto) > 0 ? Number(texto) : null);
-const tally = {
-  segredo: TALLY_SIGNING_SECRET || null,
-  conta_id: idPositivo(TALLY_CONTA_ID),
-  categoria_id: idPositivo(TALLY_CATEGORIA_ID),
-};
-const tallyConfigurado = Boolean(tally.segredo && tally.conta_id && tally.categoria_id);
-if (!tallyConfigurado) {
-  console.warn("Falta TALLY_SIGNING_SECRET, TALLY_CONTA_ID ou TALLY_CATEGORIA_ID: POST /webhooks/tally vai responder 503.");
+// Toda resposta do Tally vira lançamento do usuário 1, na conta 1 (decisão do projeto). O e-mail
+// do formulário não decide o usuário. Categoria pelo tipo marcado: 1 (saída) ou 13 (entrada),
+// ambas do usuário 1; o conferirDono confere isso a cada envio.
+const TALLY = { usuario_id: 1, conta_id: 1, categoria_id: { saida: 1, entrada: 13 } };
+
+// Só o segredo da assinatura é variável (é chave: não fica no código). Sem ele, 503.
+const tallySegredo = TALLY_SIGNING_SECRET || null;
+if (!tallySegredo) {
+  console.warn("Falta TALLY_SIGNING_SECRET: POST /webhooks/tally vai responder 503.");
 }
 
 // SUPABASE_KEY é a chave service_role (ou secret): o supabase.sql liga RLS sem políticas e
@@ -78,7 +75,7 @@ function problemaNoToken(cabecalho) {
 // A conta é feita sobre os bytes que chegaram (corpoBruto), não sobre o JSON já interpretado.
 function assinaturaTallyConfere(corpoBruto, assinatura) {
   if (!corpoBruto || typeof assinatura !== "string") return false;
-  const esperada = createHmac("sha256", tally.segredo).update(corpoBruto).digest();
+  const esperada = createHmac("sha256", tallySegredo).update(corpoBruto).digest();
   const recebida = Buffer.from(assinatura.trim(), "base64");
   return recebida.length === esperada.length && timingSafeEqual(recebida, esperada);
 }
@@ -164,7 +161,7 @@ async function buscarPaginas(usuario_id, de, ate) {
 const app = express();
 app.disable("x-powered-by");
 
-// POST /webhooks/tally: resposta do formulário do Tally vira um lançamento de saída.
+// POST /webhooks/tally: resposta do formulário do Tally vira um lançamento (entrada ou saída).
 // Fica ANTES do express.json geral porque tem parser próprio: guarda o corpo bruto para
 // conferir a assinatura e aceita até 100kb (o Tally real manda os campos com metadados).
 app.post(
@@ -176,7 +173,7 @@ app.post(
     },
   }),
   async (req, res) => {
-    if (!tallyConfigurado) {
+    if (!tallySegredo) {
       return res.status(503).json({ erro: "Webhook do Tally desligado: falta configuração no servidor." });
     }
     if (!assinaturaTallyConfere(req.corpoBruto, req.get("tally-signature"))) {
@@ -187,25 +184,15 @@ app.post(
     if (erro) return res.status(400).json({ erro });
 
     try {
-      // Achar o usuário pelo e-mail não é checagem de duplicado: essa fica só no upsert abaixo.
-      const usuario = await supabase.from("usuarios").select("usuario_id").eq("email", dados.email).maybeSingle();
-      if (usuario.error) {
-        registrarErroBanco("achar usuário do Tally", usuario.error);
-        return res.status(500).json({ erro: MENSAGEM_ERRO_BANCO });
-      }
-      if (!usuario.data) return res.status(422).json({ erro: "Nenhum usuário cadastrado com este e-mail." });
-      const { usuario_id } = usuario.data;
+      const { usuario_id, conta_id } = TALLY;
+      const categoria_id = TALLY.categoria_id[dados.tipo];
 
-      // A conta e a categoria das variáveis precisam ser deste usuário, e a categoria, de saída.
-      const problema = await conferirDono({
-        usuario_id,
-        conta_id: tally.conta_id,
-        categoria_id: tally.categoria_id,
-        tipo: "saida",
-      });
+      // Se a conta ou a categoria fixas forem arquivadas, apagadas ou mudarem de tipo no banco,
+      // a resposta é recusada com 422 em vez de gravar num lugar errado.
+      const problema = await conferirDono({ usuario_id, conta_id, categoria_id, tipo: dados.tipo });
       if (problema?.status === 500) return res.status(500).json({ erro: problema.erro });
       if (problema) {
-        return res.status(422).json({ erro: `A conta/categoria do Tally não serve para este usuário: ${problema.erro}` });
+        return res.status(422).json({ erro: `A conta/categoria fixa do Tally não serve mais: ${problema.erro}` });
       }
 
       // Idempotência no banco: ON CONFLICT (submissao_tally) DO NOTHING. Dois envios iguais, mesmo
@@ -215,9 +202,9 @@ app.post(
         .upsert(
           {
             usuario_id,
-            conta_id: tally.conta_id,
-            categoria_id: tally.categoria_id,
-            tipo: "saida",
+            conta_id,
+            categoria_id,
+            tipo: dados.tipo,
             valor: dados.valor,
             data_lancamento: dados.data_lancamento,
             descricao: dados.descricao,
